@@ -113,8 +113,6 @@ const ICON_PLAY =
 // Config
 // ---------------------------------------------------------------------------
 
-const isIOS = /iP(ad|hone|od)/.test(navigator.userAgent) ||
-  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const MIN_LANES = 4;
 const MAX_LANES = 12;
 /** noteType → 絵文字配列。tile のときは空（描画で使わない）。 */
@@ -161,7 +159,7 @@ const DEFAULT_CONFIG = {
   maxPixelRatio: 1,
   // Midy の sample キャッシュ粒度。none → worklet → segment → chunk → audio。
   // 高いほど複雑な MIDI で効率が良いが、iOS の OfflineAudioContext 不具合で落ちやすくなる。
-  cacheMode: isIOS ? "none" : "chunk",
+  cacheMode: "chunk",
   noteType: "food", // "tile" | "food" | "animal" | "object"
   characterId: 1, // 1〜10 = characters/N.webp / "custom" = ユーザー画像
 };
