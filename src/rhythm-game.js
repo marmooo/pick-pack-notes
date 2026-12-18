@@ -311,6 +311,38 @@ export const DIFFICULTIES = {
 // Note thinning & Lane Assignment
 // ---------------------------------------------------------------------------
 
+/**
+ * windowSec 秒のスライド窓（1秒刻み）でノート数を数え、その percentile
+ * 分位点を代表 NPS として返す。単純な平均（総数/曲長）だと、長い無音の
+ * イントロ・アウトロや静かな間奏で全体が薄まり、サビなど実際にプレイする
+ * 部分の密度感を過小評価してしまうため、分位点ベースにしている。
+ * duration は「最後の候補 - 最初の候補」のスパンなので、窓も最初の
+ * ノート時刻を起点に取る。times は startTime 昇順であることを前提とする。
+ */
+function measureNps(times, duration, windowSec = 4, percentile = 0.7) {
+  if (times.length === 0 || duration <= 0) return 0;
+  if (duration <= windowSec) return times.length / duration;
+
+  const hopSec = 1;
+  const counts = [];
+  let left = 0, right = 0;
+  const t0 = times[0];
+  for (let t = t0; t + windowSec <= t0 + duration; t += hopSec) {
+    while (left < times.length && times[left] < t) left++;
+    if (right < left) right = left;
+    while (right < times.length && times[right] < t + windowSec) right++;
+    counts.push(right - left);
+  }
+  if (counts.length === 0) return times.length / duration;
+
+  counts.sort((a, b) => a - b);
+  const idx = Math.min(
+    counts.length - 1,
+    Math.floor(counts.length * percentile),
+  );
+  return counts[idx] / windowSec;
+}
+
 export function thinNotes(
   notes,
   laneCount = 6,
@@ -324,241 +356,283 @@ export function thinNotes(
   const melodyStream = extractMelodyFromNotes(notes);
   if (melodyStream.length === 0) return [];
 
-  // 密度調整（targetNps に応じた間引き）
+  // 譜面構築（レーン割り当て＋スライス分割＋到達保証パス）。
+  // 密度の探索から繰り返し呼ぶため、候補列を受け取る関数に切り出す。
+  const buildChart = (candidates) => {
+    // 音高範囲の計測 + パーセンタイル用ソート（中央に偏りがちな音域をレーン全体へ広げる）
+    let minPitch = Infinity, maxPitch = -Infinity;
+    const pitchList = [];
+    for (const n of candidates) {
+      if (n.noteNumber < minPitch) minPitch = n.noteNumber;
+      if (n.noteNumber > maxPitch) maxPitch = n.noteNumber;
+      pitchList.push(n.noteNumber);
+    }
+    if (minPitch === maxPitch) {
+      minPitch -= 6;
+      maxPitch += 6;
+    }
+    pitchList.sort((a, b) => a - b);
+    const pitchRank = (p) => {
+      // 二分探索で順位 → [0,1]
+      let lo = 0, hi = pitchList.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (pitchList[mid] < p) lo = mid + 1;
+        else hi = mid;
+      }
+      return pitchList.length <= 1 ? 0.5 : lo / (pitchList.length - 1);
+    };
+
+    // 自機の移動速度に基づき、必ず次のノートに間に合うようにレーンを割り当てる（Reachability）
+    // 譜面生成時は実操作より余裕を持たせる（ギリギリの横移動を避ける）
+    const moveInterval = cfg.moveInterval ?? 0.20;
+    const planInterval = moveInterval * 1.2;
+    const result = [];
+    let prevLane = Math.floor(laneCount / 2);
+    let prevTime = candidates[0].startTime - 1.0;
+    let sameLaneStreak = 0;
+
+    for (let ci = 0; ci < candidates.length; ci++) {
+      const note = candidates[ci];
+      const st = note.startTime;
+      const end = Math.min(
+        Math.max(note.endTime, st + BLOCK_MIN_DURATION),
+        st + BLOCK_MAX_DURATION,
+      );
+
+      // 線形マップと順位マップを混ぜて、音域の偏りを抑えつつ高低差を保つ
+      const pitchNorm = (note.noteNumber - minPitch) /
+        Math.max(1, maxPitch - minPitch);
+      const rankNorm = pitchRank(note.noteNumber);
+      // 端のレーンも使いやすいようわずかにコントラストを強調
+      const blended = Math.min(
+        1,
+        Math.max(0, pitchNorm * 0.35 + rankNorm * 0.65),
+      );
+      const stretched = Math.pow(blended, 0.85); // 低域寄りを少し持ち上げ
+      let idealLane = Math.round(stretched * (laneCount - 1));
+
+      // 移動可能時間 dt と最大移動レーン数（余裕込みなので切り捨て寄り）
+      const dt = Math.max(0, st - prevTime);
+      const maxShift = Math.max(1, Math.floor(dt / planInterval));
+
+      // 直前と同じレーンが続きすぎる場合、時間に余裕があるときだけ左右に振る
+      if (idealLane === prevLane) {
+        sameLaneStreak++;
+      } else {
+        sameLaneStreak = 0;
+      }
+      if (sameLaneStreak >= 3 && maxShift >= 2) {
+        // 少なくとも 2 レーン分の余裕があるときだけ横移動を足す
+        const bias = ((ci * 3 + note.noteNumber) & 1) === 0 ? -1 : 1;
+        const jump = Math.min(maxShift - 1, sameLaneStreak >= 5 ? 2 : 1);
+        idealLane = Math.max(
+          0,
+          Math.min(laneCount - 1, prevLane + bias * Math.max(1, jump)),
+        );
+        sameLaneStreak = 0;
+      }
+
+      // 直前のレーンから maxShift 以内にクランプ
+      let lane = idealLane;
+      if (lane > prevLane + maxShift) {
+        lane = prevLane + maxShift;
+      } else if (lane < prevLane - maxShift) {
+        lane = prevLane - maxShift;
+      }
+      lane = Math.max(0, Math.min(laneCount - 1, lane));
+
+      prevLane = lane;
+      // 判定はノート先頭（startTime）基準なので、移動余裕も start→start で見積もる
+      prevTime = st;
+
+      result.push({
+        noteNumber: note.noteNumber,
+        startTime: st,
+        endTime: end,
+        channel: note.channel,
+        programNumber: note.programNumber,
+        lane, // 0 〜 laneCount - 1
+        width: 1, // 集めるノートは 1 レーン幅
+        duration: end - st,
+        picked: false,
+        missed: false,
+        judged: false,
+        judgment: null,
+        holdActive: false,
+        isSlice: false, // ロングノートを分解して生成された断片ノート
+        // 論理ノート ID。ロング分割後のスライスでも共有し、絵文字を揃える。
+        groupId: ci,
+      });
+    }
+
+    // 後処理パス1：ロングノートを短い矩形ノートに分解する。
+    // SLICE_SIZE 秒を超えるノートは均等な長さの断片（スライス）に分割する。
+    // スライスは同じレーンに隙間なく並び、isSlice: true が付く。
+    const SLICE_SIZE = 0.22; // 1スライスの最大長（秒）
+    const SLICE_GAP = 0.04; // スライス間のギャップ（秒）
+    const expanded = [];
+    for (let i = 0; i < result.length; i++) {
+      const note = result[i];
+      const dur = note.endTime - note.startTime;
+      if (dur <= SLICE_SIZE * 1.5) {
+        // 短いノートはそのまま
+        expanded.push(note);
+      } else {
+        // スライスに分割（同一 groupId で絵文字を共有）
+        const sliceCount = Math.ceil(dur / (SLICE_SIZE + SLICE_GAP));
+        const sliceDur = (dur - SLICE_GAP * (sliceCount - 1)) / sliceCount;
+        for (let s = 0; s < sliceCount; s++) {
+          const sliceSt = note.startTime + s * (sliceDur + SLICE_GAP);
+          const sliceEnd = sliceSt + sliceDur;
+          expanded.push({
+            noteNumber: note.noteNumber,
+            startTime: sliceSt,
+            endTime: sliceEnd,
+            channel: note.channel,
+            programNumber: note.programNumber,
+            lane: note.lane,
+            width: 1,
+            duration: sliceDur,
+            picked: false,
+            missed: false,
+            judged: false,
+            judgment: null,
+            holdActive: false,
+            isSlice: s > 0, // 2枚目以降がスライス（薄く描画）
+            groupId: note.groupId,
+          });
+        }
+      }
+    }
+
+    // 絵文字インデックスをグループ単位でランダム割り当て（noteNumber % N は使わない）
+    assignEmojiIndices(expanded);
+
+    // 後処理パス2：時間軸の重なりを除去する。
+    // 前のノートの endTime が次のノートの startTime を超える場合クリップする。
+    const NOTE_GAP = 0.04;
+    for (let i = 0; i < expanded.length - 1; i++) {
+      const curr = expanded[i];
+      const next = expanded[i + 1];
+      const maxEnd = next.startTime - NOTE_GAP;
+      if (curr.endTime > maxEnd) {
+        curr.endTime = Math.max(
+          curr.startTime + BLOCK_MIN_DURATION * 0.5,
+          maxEnd,
+        );
+        curr.duration = curr.endTime - curr.startTime;
+      }
+    }
+
+    // 後処理パス3：物理的に到達不可能なレーン差を解消する。
+    // 判定は startTime 基準のため、移動余裕も start→start で計算する。
+    // planInterval に余裕を含め、floor で切り捨ててギリギリ配置を避ける。
+    for (let i = 1; i < expanded.length; i++) {
+      const prev = expanded[i - 1];
+      const curr = expanded[i];
+      const availableTime = Math.max(0, curr.startTime - prev.startTime);
+      const maxReach = Math.max(1, Math.floor(availableTime / planInterval));
+      const clamped = Math.max(
+        prev.lane - maxReach,
+        Math.min(prev.lane + maxReach, curr.lane),
+      );
+      curr.lane = Math.max(0, Math.min(laneCount - 1, clamped));
+    }
+
+    // 後処理パス4：同一レーン連打が続く区間で、時間に余裕があるときだけ横移動を挿入する。
+    // スライス（isSlice）は元ロングの位置を維持するため対象外。
+    let streak = 1;
+    for (let i = 1; i < expanded.length; i++) {
+      const prev = expanded[i - 1];
+      const curr = expanded[i];
+      if (curr.isSlice || prev.isSlice) {
+        streak = 1;
+        continue;
+      }
+      if (curr.lane === prev.lane) {
+        streak++;
+        if (streak >= 3) {
+          const availableTime = Math.max(0, curr.startTime - prev.startTime);
+          const maxReach = Math.max(
+            0,
+            Math.floor(availableTime / planInterval),
+          );
+          // 1レーン余裕を残せるときだけ振る（maxReach >= 2）
+          if (maxReach >= 2) {
+            const bias = ((i + curr.noteNumber) & 1) === 0 ? -1 : 1;
+            let alt = prev.lane +
+              bias * Math.min(maxReach - 1, streak >= 5 ? 2 : 1);
+            alt = Math.max(0, Math.min(laneCount - 1, alt));
+            if (alt === prev.lane) {
+              alt = Math.max(0, Math.min(laneCount - 1, prev.lane - bias));
+            }
+            curr.lane = alt;
+            streak = 1;
+          }
+        }
+      } else {
+        streak = 1;
+      }
+    }
+
+    return expanded;
+  };
+
+  // 密度調整: targetNps の帯に収まるよう、間引き間隔 iv を二分探索する。
+  // 密度はスライス分割まで含めた最終譜面の代表NPSで測る。従来は
+  // 「主旋律の平均NPSが上限を超えたら (1/上限)*0.75 秒間隔で間引く」
+  // 方式だったが、(1) 0.75 倍の間隔では上限の 1.33 倍までの密度が残り、
+  // (2) 平均で判定するため局所的なピークが帯を超えても間引かれず、
+  // (3) 後段のスライス分割で増えるノートが数に入っていなかった。
+  // 間引きは誤差拡散式（仮想スケジュールを iv だけ進める）で、グリッド上の
+  // 等間隔ノート列でも中間密度が作れる。帯の中央に最も近い結果を保持し
+  // （同距離なら疎な側を優先）、主旋律自体が疎で帯下限に届かない曲では
+  // 最も密度の高い結果（ほぼ間引きなし）が選ばれる。
   const [minNps, maxNps] = cfg.targetNps ?? [3.2, 4.8];
   const span = melodyStream[melodyStream.length - 1].startTime -
     melodyStream[0].startTime;
-  const currentNps = span > 0 ? melodyStream.length / span : 0;
+  if (span <= 0) return buildChart(melodyStream);
 
-  let candidates = melodyStream;
-  if (currentNps > maxNps && span > 0) {
-    const minInterval = (1 / maxNps) * 0.75;
-    const thinned = [];
-    let lastT = -1e9;
-    for (const n of candidates) {
-      if (n.startTime - lastT >= minInterval) {
-        thinned.push(n);
-        lastT = n.startTime;
-      }
+  const thinByInterval = (iv) => {
+    const kept = [];
+    let nextKeep = -1e9;
+    for (const n of melodyStream) {
+      const st = n.startTime;
+      if (st < nextKeep) continue;
+      kept.push(n);
+      const next = nextKeep + iv;
+      nextKeep = next < st ? st + iv : next;
     }
-    candidates = thinned;
-  }
-
-  // 音高範囲の計測 + パーセンタイル用ソート（中央に偏りがちな音域をレーン全体へ広げる）
-  let minPitch = Infinity, maxPitch = -Infinity;
-  const pitchList = [];
-  for (const n of candidates) {
-    if (n.noteNumber < minPitch) minPitch = n.noteNumber;
-    if (n.noteNumber > maxPitch) maxPitch = n.noteNumber;
-    pitchList.push(n.noteNumber);
-  }
-  if (minPitch === maxPitch) {
-    minPitch -= 6;
-    maxPitch += 6;
-  }
-  pitchList.sort((a, b) => a - b);
-  const pitchRank = (p) => {
-    // 二分探索で順位 → [0,1]
-    let lo = 0, hi = pitchList.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (pitchList[mid] < p) lo = mid + 1;
-      else hi = mid;
-    }
-    return pitchList.length <= 1 ? 0.5 : lo / (pitchList.length - 1);
+    return kept;
   };
 
-  // 自機の移動速度に基づき、必ず次のノートに間に合うようにレーンを割り当てる（Reachability）
-  // 譜面生成時は実操作より余裕を持たせる（ギリギリの横移動を避ける）
-  const moveInterval = cfg.moveInterval ?? 0.20;
-  const planInterval = moveInterval * 1.2;
-  const result = [];
-  let prevLane = Math.floor(laneCount / 2);
-  let prevTime = candidates[0].startTime - 1.0;
-  let sameLaneStreak = 0;
-
-  for (let ci = 0; ci < candidates.length; ci++) {
-    const note = candidates[ci];
-    const st = note.startTime;
-    const end = Math.min(
-      Math.max(note.endTime, st + BLOCK_MIN_DURATION),
-      st + BLOCK_MAX_DURATION,
-    );
-
-    // 線形マップと順位マップを混ぜて、音域の偏りを抑えつつ高低差を保つ
-    const pitchNorm = (note.noteNumber - minPitch) /
-      Math.max(1, maxPitch - minPitch);
-    const rankNorm = pitchRank(note.noteNumber);
-    // 端のレーンも使いやすいようわずかにコントラストを強調
-    const blended = Math.min(
-      1,
-      Math.max(0, pitchNorm * 0.35 + rankNorm * 0.65),
-    );
-    const stretched = Math.pow(blended, 0.85); // 低域寄りを少し持ち上げ
-    let idealLane = Math.round(stretched * (laneCount - 1));
-
-    // 移動可能時間 dt と最大移動レーン数（余裕込みなので切り捨て寄り）
-    const dt = Math.max(0, st - prevTime);
-    const maxShift = Math.max(1, Math.floor(dt / planInterval));
-
-    // 直前と同じレーンが続きすぎる場合、時間に余裕があるときだけ左右に振る
-    if (idealLane === prevLane) {
-      sameLaneStreak++;
+  const targetMid = (minNps + maxNps) / 2;
+  let lo = 0.01, hi = 2.0;
+  let bestChart = null;
+  let bestNps = null;
+  for (let iter = 0; iter < 24; iter++) {
+    const iv = (lo + hi) / 2;
+    const chart = buildChart(thinByInterval(iv));
+    const nps = measureNps(chart.map((r) => r.startTime), span);
+    if (
+      bestNps === null ||
+      Math.abs(nps - targetMid) < Math.abs(bestNps - targetMid) ||
+      (Math.abs(nps - targetMid) === Math.abs(bestNps - targetMid) &&
+        nps < bestNps)
+    ) {
+      bestChart = chart;
+      bestNps = nps;
+    }
+    if (nps > targetMid) {
+      lo = iv; // 密度が高すぎる → もっと間引く（iv を大きく）
+    } else if (nps < targetMid) {
+      hi = iv; // 密度が低すぎる → 間引きを弱める（iv を小さく）
     } else {
-      sameLaneStreak = 0;
-    }
-    if (sameLaneStreak >= 3 && maxShift >= 2) {
-      // 少なくとも 2 レーン分の余裕があるときだけ横移動を足す
-      const bias = ((ci * 3 + note.noteNumber) & 1) === 0 ? -1 : 1;
-      const jump = Math.min(maxShift - 1, sameLaneStreak >= 5 ? 2 : 1);
-      idealLane = Math.max(
-        0,
-        Math.min(laneCount - 1, prevLane + bias * Math.max(1, jump)),
-      );
-      sameLaneStreak = 0;
-    }
-
-    // 直前のレーンから maxShift 以内にクランプ
-    let lane = idealLane;
-    if (lane > prevLane + maxShift) {
-      lane = prevLane + maxShift;
-    } else if (lane < prevLane - maxShift) {
-      lane = prevLane - maxShift;
-    }
-    lane = Math.max(0, Math.min(laneCount - 1, lane));
-
-    prevLane = lane;
-    // 判定はノート先頭（startTime）基準なので、移動余裕も start→start で見積もる
-    prevTime = st;
-
-    result.push({
-      noteNumber: note.noteNumber,
-      startTime: st,
-      endTime: end,
-      channel: note.channel,
-      programNumber: note.programNumber,
-      lane, // 0 〜 laneCount - 1
-      width: 1, // 集めるノートは 1 レーン幅
-      duration: end - st,
-      picked: false,
-      missed: false,
-      judged: false,
-      judgment: null,
-      holdActive: false,
-      isSlice: false, // ロングノートを分解して生成された断片ノート
-      // 論理ノート ID。ロング分割後のスライスでも共有し、絵文字を揃える。
-      groupId: ci,
-    });
-  }
-
-  // 後処理パス1：ロングノートを短い矩形ノートに分解する。
-  // SLICE_SIZE 秒を超えるノートは均等な長さの断片（スライス）に分割する。
-  // スライスは同じレーンに隙間なく並び、isSlice: true が付く。
-  const SLICE_SIZE = 0.22; // 1スライスの最大長（秒）
-  const SLICE_GAP = 0.04; // スライス間のギャップ（秒）
-  const expanded = [];
-  for (let i = 0; i < result.length; i++) {
-    const note = result[i];
-    const dur = note.endTime - note.startTime;
-    if (dur <= SLICE_SIZE * 1.5) {
-      // 短いノートはそのまま
-      expanded.push(note);
-    } else {
-      // スライスに分割（同一 groupId で絵文字を共有）
-      const sliceCount = Math.ceil(dur / (SLICE_SIZE + SLICE_GAP));
-      const sliceDur = (dur - SLICE_GAP * (sliceCount - 1)) / sliceCount;
-      for (let s = 0; s < sliceCount; s++) {
-        const sliceSt = note.startTime + s * (sliceDur + SLICE_GAP);
-        const sliceEnd = sliceSt + sliceDur;
-        expanded.push({
-          noteNumber: note.noteNumber,
-          startTime: sliceSt,
-          endTime: sliceEnd,
-          channel: note.channel,
-          programNumber: note.programNumber,
-          lane: note.lane,
-          width: 1,
-          duration: sliceDur,
-          picked: false,
-          missed: false,
-          judged: false,
-          judgment: null,
-          holdActive: false,
-          isSlice: s > 0, // 2枚目以降がスライス（薄く描画）
-          groupId: note.groupId,
-        });
-      }
+      break;
     }
   }
-
-  // 絵文字インデックスをグループ単位でランダム割り当て（noteNumber % N は使わない）
-  assignEmojiIndices(expanded);
-
-  // 後処理パス2：時間軸の重なりを除去する。
-  // 前のノートの endTime が次のノートの startTime を超える場合クリップする。
-  const NOTE_GAP = 0.04;
-  for (let i = 0; i < expanded.length - 1; i++) {
-    const curr = expanded[i];
-    const next = expanded[i + 1];
-    const maxEnd = next.startTime - NOTE_GAP;
-    if (curr.endTime > maxEnd) {
-      curr.endTime = Math.max(
-        curr.startTime + BLOCK_MIN_DURATION * 0.5,
-        maxEnd,
-      );
-      curr.duration = curr.endTime - curr.startTime;
-    }
-  }
-
-  // 後処理パス3：物理的に到達不可能なレーン差を解消する。
-  // 判定は startTime 基準のため、移動余裕も start→start で計算する。
-  // planInterval に余裕を含め、floor で切り捨ててギリギリ配置を避ける。
-  for (let i = 1; i < expanded.length; i++) {
-    const prev = expanded[i - 1];
-    const curr = expanded[i];
-    const availableTime = Math.max(0, curr.startTime - prev.startTime);
-    const maxReach = Math.max(1, Math.floor(availableTime / planInterval));
-    const clamped = Math.max(
-      prev.lane - maxReach,
-      Math.min(prev.lane + maxReach, curr.lane),
-    );
-    curr.lane = Math.max(0, Math.min(laneCount - 1, clamped));
-  }
-
-  // 後処理パス4：同一レーン連打が続く区間で、時間に余裕があるときだけ横移動を挿入する。
-  // スライス（isSlice）は元ロングの位置を維持するため対象外。
-  let streak = 1;
-  for (let i = 1; i < expanded.length; i++) {
-    const prev = expanded[i - 1];
-    const curr = expanded[i];
-    if (curr.isSlice || prev.isSlice) {
-      streak = 1;
-      continue;
-    }
-    if (curr.lane === prev.lane) {
-      streak++;
-      if (streak >= 3) {
-        const availableTime = Math.max(0, curr.startTime - prev.startTime);
-        const maxReach = Math.max(0, Math.floor(availableTime / planInterval));
-        // 1レーン余裕を残せるときだけ振る（maxReach >= 2）
-        if (maxReach >= 2) {
-          const bias = ((i + curr.noteNumber) & 1) === 0 ? -1 : 1;
-          let alt = prev.lane +
-            bias * Math.min(maxReach - 1, streak >= 5 ? 2 : 1);
-          alt = Math.max(0, Math.min(laneCount - 1, alt));
-          if (alt === prev.lane) {
-            alt = Math.max(0, Math.min(laneCount - 1, prev.lane - bias));
-          }
-          curr.lane = alt;
-          streak = 1;
-        }
-      }
-    } else {
-      streak = 1;
-    }
-  }
-
-  return expanded;
+  return bestChart;
 }
 
 // ---------------------------------------------------------------------------
