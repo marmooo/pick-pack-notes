@@ -1,6 +1,5 @@
 {
   "imports": {
-    "/pick-pack-notes/": "./src/",
-    "/zip-zap-notes/": "./src/"
+    "/pick-pack-notes/": "./src/"
   }
 }
